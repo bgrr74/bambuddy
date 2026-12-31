@@ -8,7 +8,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { screen } from '@testing-library/react';
+import { screen, within, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { render } from '../utils';
 import { PrintersPage } from '../../pages/PrintersPage';
 import { http, HttpResponse } from 'msw';
@@ -126,5 +127,58 @@ describe('PrintersPage — size S metrics line (#2674)', () => {
 
     expect(await screen.findByText('1h 23m')).toBeInTheDocument();
     expect(screen.queryByText('0/0')).not.toBeInTheDocument();
+  });
+});
+
+describe('PrintersPage — experimental farm card', () => {
+  beforeEach(() => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : null);
+  });
+
+  afterEach(() => {
+    vi.mocked(localStorage.getItem).mockReset();
+  });
+
+  it('shows print details and AMS slots with their actual remaining filament', async () => {
+    useStatus({
+      ...printingStatus,
+      current_print: 'Farm print.3mf',
+      subtask_name: 'Farm print',
+      tray_now: 0,
+      ams: [{ id: 0, tray: [{ id: 0, tray_type: 'PLA', tray_color: '00FF00FF', remain: 10 }] }],
+    });
+    render(<PrintersPage />);
+    const card = await screen.findByTestId('farm-card');
+    expect(await within(card).findByText('1h 23m')).toBeInTheDocument();
+    expect(within(card).getByTestId('farm-print-name')).toHaveTextContent('Farm print');
+    expect(within(card).getByTestId('farm-progress')).toHaveTextContent('42%');
+    expect(within(card).getByTestId('farm-metrics')).toHaveTextContent('120/267');
+    expect(within(card).getByTitle('PLA · 10%')).toBeInTheDocument();
+    // Unreported slots are unknown, not necessarily physically empty.
+    expect(within(card).getAllByText('?')).toHaveLength(3);
+  });
+
+  it.each([
+    ['IDLE', true, 'Idle'],
+    ['IDLE', false, 'Offline'],
+  ])('keeps the fixed information rows without a bogus percentage (%s, connected=%s)', async (state, connected, label) => {
+    useStatus({ ...idleStatus, state, connected });
+    render(<PrintersPage />);
+    const card = await screen.findByTestId('farm-card');
+    await waitFor(() => expect(within(card).getByTestId('farm-status')).toHaveTextContent(label));
+    expect(within(card).getByTestId('farm-progress')).toBeEmptyDOMElement();
+    expect(within(card).getByTestId('farm-metrics')).toBeEmptyDOMElement();
+    expect(within(card).getByTestId('farm-filaments')).toBeInTheDocument();
+  });
+
+  it('returns to the experimental size after drilling down into M', async () => {
+    useStatus(idleStatus);
+    const user = userEvent.setup();
+    render(<PrintersPage />);
+    await user.click(await screen.findByTestId('farm-card'));
+    expect(await screen.findByRole('button', { name: 'Back' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Back' }));
+    expect(await screen.findByTestId('farm-card')).toBeInTheDocument();
+    expect(localStorage.setItem).toHaveBeenLastCalledWith('printerCardSize', '1.5');
   });
 });
