@@ -1437,6 +1437,9 @@ function StatusSummaryBar({ printers }: { printers: Printer[] | undefined }) {
 
 type SortOption = 'name' | 'status' | 'model' | 'location' | 'eta';
 type ViewMode = 'expanded' | 'compact';
+// Experimental monitoring card. Keep every previously persisted integer size
+// unchanged (1 now displays as XS); camera-wall sizes remain independent.
+const FARM_CARD_SIZE = 1.5;
 
 type ToolbarDropdownOption<T extends string> = {
   value: T;
@@ -4295,10 +4298,11 @@ function PrinterCard({
   // returns, where a hook would break the rules-of-hooks ordering, and
   // building ten strings per render costs nothing.
   const cardScaleStyle = buildCardScaleStyle(cardSize);
+  const farmCard = cardSize === FARM_CARD_SIZE;
 
   const getImageSize = () => {
     switch (cardSize) {
-      case 1: return 'w-10 h-10';
+      case 1: case FARM_CARD_SIZE: return 'w-10 h-10';
       case 2: return 'w-14 h-14';
       case 3: return 'w-16 h-16';
       case 4: return 'w-20 h-20';
@@ -4307,7 +4311,7 @@ function PrinterCard({
   };
   const getTitleSize = () => {
     switch (cardSize) {
-      case 1: return 'text-base truncate';
+      case 1: case FARM_CARD_SIZE: return 'text-base truncate';
       case 2: return 'text-lg';
       case 3: return 'text-xl';
       case 4: return 'text-2xl';
@@ -4316,7 +4320,7 @@ function PrinterCard({
   };
   const getSpacing = () => {
     switch (cardSize) {
-      case 1: return 'mb-2';
+      case 1: case FARM_CARD_SIZE: return 'mb-2';
       case 2: return 'mb-4';
       case 3: return 'mb-5';
       case 4: return 'mb-6';
@@ -4875,7 +4879,7 @@ function PrinterCard({
               <div className="min-w-0 flex-1">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2">
-                    <h3 className={`font-semibold text-white ${getTitleSize()}`}>{printer.name}</h3>
+                    <h3 className={`font-semibold text-white ${getTitleSize()}`} title={farmCard ? printer.name : undefined}>{printer.name}</h3>
                     {/* Connection indicator dot for compact mode */}
                     {viewMode === 'compact' && (() => {
                       const hmsErrors = status?.connected && status.hms_errors ? filterKnownHMSErrors(status.hms_errors) : [];
@@ -4907,6 +4911,18 @@ function PrinterCard({
                       );
                     })()}
                   </div>
+                  {farmCard && queueCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => navigate('/queue')}
+                      className="flex shrink-0 items-center gap-1 px-1.5 py-0.5 rounded-full text-xs bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-400 hover:opacity-80 transition-opacity"
+                      title={t('printers.queue.inQueue', { count: queueCount })}
+                      aria-label={t('printers.queue.inQueue', { count: queueCount })}
+                    >
+                      <Layers className="w-3 h-3" />
+                      {queueCount}
+                    </button>
+                  )}
                   {viewMode === 'compact' && plateChangerChip(true)}
                   {viewMode === 'compact' && showClearPlateButton && (
                     <button
@@ -5268,7 +5284,119 @@ function PrinterCard({
 
         {/* Status — see the equivalent defensive `=== false` check on the
             header pill above for why this is not `!printer.is_active`. */}
-        {printer.is_active === false ? (
+        {farmCard ? (() => {
+          const live = !!status?.connected && printer.is_active !== false;
+          const active = live && isPrintingOrPaused;
+          const preheat = live && !active ? queuePreheat : null;
+          const failed = live && status?.state === 'FAILED';
+          const problem = live && (status?.hms_errors ? filterKnownHMSErrors(status.hms_errors).length > 0 : false);
+          const held = showClearPlateButton;
+          const name = active ? activePrintName : preheat ? preheat.job_name
+            : held ? retainedPrintJob?.name
+            : failed && status?.current_print ? formatPrintName(status.subtask_name || status.current_print, status.gcode_file, t, activePlateLabel) : null;
+          const notice = printer.is_active === false
+            ? [t('printers.maintenance.pillLabel'), printer.maintenance_reason].filter(Boolean).join(': ')
+            : held ? t('queue.timeline.waitingForPlateConfirmation')
+            : !live ? t(`printers.connection.${connectionState === 'connected' ? 'pending' : connectionState}`)
+            : failed ? t('printers.status.failed')
+            : problem ? t('printers.status.problem')
+            : preheat ? preheatStageLabel(preheat, t)
+            : getStatusDisplay(status?.state, status?.stg_cur_name, t);
+          const progress = preheat && status ? preheatProgress(preheat, status.temperatures, soakSecondsLeft)
+            : active || failed ? status?.progress : held && live ? 100 : null;
+          const percent = progress != null && Number.isFinite(progress) ? Math.max(0, Math.min(100, progress)) : null;
+          const noticeColor = failed || problem ? 'text-red-600 dark:text-red-400'
+            : held || status?.state === 'PAUSE' || preheat ? 'text-amber-600 dark:text-amber-400' : 'text-bambu-gray';
+          const barColor = failed || problem ? 'bg-status-error' : preheat ? 'bg-orange-400'
+            : status?.state === 'PAUSE' ? 'bg-status-warning' : 'bg-bambu-green';
+          // Read-only tiles; detailed configuration and all controls remain in M.
+          // Same priority as the expanded card: Spoolman, inventory, AMS.
+          const renderSlot = (tray: AMSTray | undefined, amsId: number, slot: number, globalId: number, label?: string) => {
+            const empty = !tray?.tray_type;
+            const tag = (tray?.tray_uuid || tray?.tag_uid || getFallbackSpoolTag(printer.serial_number, amsId, slot)).toUpperCase();
+            const inventory = onGetAssignment?.(printer.id, amsId, slot)?.spool;
+            const assigned = spoolmanEnabled && !spoolmanLoading ? spoolmanSlotAssignments?.find(a => a.printer_id === printer.id && a.ams_id === amsId && a.tray_id === slot) : undefined;
+            const assignedSpool = assigned ? spoolmanSpools?.find(sp => sp.id === assigned.spoolman_spool_id) : undefined;
+            const weightFill = (sp: { label_weight?: number | null; weight_used?: number | null } | null | undefined) =>
+              sp?.label_weight && sp.label_weight > 0 && sp.weight_used != null
+                ? Math.round(Math.max(0, sp.label_weight - sp.weight_used) / sp.label_weight * 100) : null;
+            const rawFill = getSpoolmanFillLevel(linkedSpools?.[tag]) ?? weightFill(assignedSpool)
+              ?? inventoryFillOverAms(weightFill(inventory), tray) ?? (tray && tray.remain >= 0 ? tray.remain : null);
+            const fill = !empty && live && rawFill != null && Number.isFinite(rawFill) ? Math.min(100, Math.max(0, rawFill)) : null;
+            const material = tray?.tray_type || t(getEmptySlotKind(tray) === 'reset' ? 'ams.slotUnconfigured' : 'ams.slotEmpty');
+            const title = [label, material, fill != null ? `${fill}%` : null].filter(Boolean).join(' · ');
+            const isExternal = amsId === EXTERNAL_AMS_ID;
+            const dualExternal = isExternal && !trayLayout.rack && (printer.nozzle_count === 2 || status?.temperatures?.nozzle_2 !== undefined) && effectiveTrayNow === 254;
+            const selected = live && !empty && (dualExternal
+              ? (globalId === 254 && status?.active_extruder === 1) || (globalId === 255 && status?.active_extruder === 0)
+              : effectiveTrayNow === globalId || tray?.in_hotend === true);
+            const mappingIndex = active && Array.isArray(status?.ams_mapping) ? status.ams_mapping.indexOf(globalId) : -1;
+            const expected = live && expectedTray === globalId;
+            const ranOut = live && previousTray === globalId;
+            return (
+              <div key={globalId} title={title} className={`relative min-w-0 rounded-lg bg-bambu-dark-secondary p-1 text-center ${expected ? 'ring-2 ring-amber-400' : ranOut ? 'ring-2 ring-red-500/60' : selected ? 'ring-2 ring-bambu-green' : ''} ${!live || empty ? 'opacity-50' : ''}`}>
+                {mappingIndex >= 0 && <span className="absolute top-0.5 right-0.5 rounded px-0.5 text-[8px] leading-none bg-bambu-green text-bambu-dark" title={t('printers.activeJobSlot.title', { n: mappingIndex + 1 })}>P{mappingIndex + 1}</span>}
+                <FilamentSlotCircle trayColor={live ? tray?.tray_color : null} trayType={tray?.tray_type} isEmpty={empty} emptyKind={getEmptySlotKind(tray)} slotNumber={slot + 1} />
+                <div className="truncate text-[10px] font-medium text-white">{material}</div>
+                <div className="mt-1 h-1.5 rounded-full overflow-hidden bg-bambu-dark-tertiary">
+                  {fill != null && <div className="h-full rounded-full" style={{ width: `${fill}%`, backgroundColor: getFillBarColor(fill) }} />}
+                </div>
+              </div>
+            );
+          };
+          const externals = status?.vt_tray ?? [];
+          const showExternals = !externalSpoolHidden || amsData.length === 0;
+          return (
+            <div className="min-w-0" data-testid="farm-card">
+              <div className="h-5 truncate text-xs font-medium text-white" title={name || undefined} data-testid="farm-print-name">{name}</div>
+              <div className={`h-5 truncate text-xs font-medium ${noticeColor}`} title={notice} data-testid="farm-status">{notice}</div>
+              <div className="flex h-5 items-center gap-2" data-testid="farm-progress">
+                {percent != null && (
+                  <>
+                    <div className="h-1.5 flex-1 min-w-0 overflow-hidden rounded-full bg-bambu-dark-tertiary">
+                      <div className={`h-full rounded-full transition-all ${barColor}`} style={{ width: `${percent}%` }} />
+                    </div>
+                    {!preheat && <span className="w-9 shrink-0 text-right text-xs tabular-nums">{Math.round(percent)}%</span>}
+                  </>
+                )}
+              </div>
+              <div className="flex h-5 items-center gap-2 overflow-hidden text-[11px] leading-none text-bambu-gray" data-testid="farm-metrics">
+                {active && status?.remaining_time != null && status.remaining_time > 0 && (
+                  <>
+                    <span className="flex shrink-0 items-center gap-1"><Clock className="w-3 h-3" />{formatDuration(status.remaining_time * 60)}</span>
+                    <span className="min-w-0 truncate font-medium text-bambu-green" title={`ETA ${formatETA(status.remaining_time, timeFormat, t)}`}>ETA {formatETA(status.remaining_time, timeFormat, t)}</span>
+                  </>
+                )}
+                {active && status?.layer_num != null && status.total_layers != null && status.total_layers > 0 && (
+                  <span className="flex min-w-0 items-center gap-1" title={`${status.layer_num}/${status.total_layers}`}><Layers className="w-3 h-3 shrink-0" /><span className="truncate">{status.layer_num}/{status.total_layers}</span></span>
+                )}
+                {preheat && soakSecondsLeft != null && <span className="truncate">{t('printers.queuePreheat.soakLeft', { time: formatCountdown(soakSecondsLeft) })}</span>}
+              </div>
+              <div className="mt-2 border-t border-bambu-dark-tertiary pt-2 min-h-[76px] space-y-2" data-testid="farm-filaments">
+                {amsData.map(ams => {
+                  const label = amsLabels?.[ams.id] || getAmsLabel(ams.id, ams.ams_type);
+                  const count = amsUnitSlotCount(ams);
+                  return (
+                    <div key={ams.id}>
+                      <div className="h-4 truncate text-[11px] font-medium text-white" title={label}>{label}</div>
+                      <div className="grid gap-1 rounded-lg bg-bambu-dark p-1" style={{ gridTemplateColumns: `repeat(${Math.min(4, count)}, minmax(0, 1fr))` }}>
+                        {Array.from({ length: count }, (_, slot) => renderSlot(trayForSlot(ams.tray, slot), ams.id, slot, getGlobalTrayId(ams.id, slot, false, ams.ams_type)))}
+                      </div>
+                    </div>
+                  );
+                })}
+                {showExternals && externals.length > 0 && (
+                  <div>
+                    <div className="h-4 truncate text-[11px] font-medium text-white">{t('printers.external')}</div>
+                    <div className="grid grid-cols-4 gap-1 rounded-lg bg-bambu-dark p-1">
+                      {externals.map(tray => renderSlot(tray, EXTERNAL_AMS_ID, externalSlotIndex(tray.id ?? 254), tray.id ?? 254, externalSlotName(externalSlots, tray.id ?? 254)))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })() : printer.is_active === false ? (
           // Maintenance mode (#1476) — replaces the cover/progress container
           // so the card keeps the same height. Renders for both compact and
           // expanded view modes so the printer stays visible but plainly
@@ -10798,10 +10926,10 @@ export function PrintersPage() {
   const [sortAsc, setSortAsc] = useState<boolean>(() => {
     return localStorage.getItem('printerSortAsc') !== 'false';
   });
-  // Card size: 1=small, 2=medium, 3=large, 4=xl
+  // 1=XS (old S), 1.5=new S, 2=M, 3=L, 4=XL.
   const [cardSize, setCardSize] = useState<number>(() => {
-    const saved = localStorage.getItem('printerCardSize');
-    return saved ? parseInt(saved, 10) : 2; // Default to medium
+    const saved = Number(localStorage.getItem('printerCardSize'));
+    return [1, FARM_CARD_SIZE, 2, 3, 4].includes(saved) ? saved : 2;
   });
   // Page view: 'cards' = printer cards (default), 'camwall' = grid of live camera tiles
   const [pageView, setPageView] = useState<'cards' | 'camwall'>(() => {
@@ -10833,7 +10961,8 @@ export function PrintersPage() {
     return saved === 'off' || saved === 'compact' || saved === 'full' ? saved : 'full';
   });
   // Derive viewMode from cardSize: S=compact, M/L/XL=expanded
-  const viewMode: ViewMode = cardSize === 1 ? 'compact' : 'expanded';
+  const viewMode: ViewMode = cardSize === 1 || cardSize === FARM_CARD_SIZE ? 'compact' : 'expanded';
+  const compactReturnSize = useRef(1);
   const [compactDrilldownPrinterId, setCompactDrilldownPrinterId] = useState<number | null>(null);
   const scrollPrinterIntoView = useCallback((printerId: number) => {
     requestAnimationFrame(() => {
@@ -10850,16 +10979,17 @@ export function PrintersPage() {
     });
   }, []);
   const openCompactCard = useCallback((printerId: number) => {
+    compactReturnSize.current = cardSize === FARM_CARD_SIZE ? FARM_CARD_SIZE : 1;
     setCompactDrilldownPrinterId(printerId);
     setCardSize(2);
     localStorage.setItem('printerCardSize', '2');
     scrollPrinterIntoView(printerId);
-  }, [scrollPrinterIntoView]);
+  }, [scrollPrinterIntoView, cardSize]);
   const returnToCompactCards = useCallback(() => {
     const printerId = compactDrilldownPrinterId;
     setCompactDrilldownPrinterId(null);
-    setCardSize(1);
-    localStorage.setItem('printerCardSize', '1');
+    setCardSize(compactReturnSize.current);
+    localStorage.setItem('printerCardSize', String(compactReturnSize.current));
     if (printerId != null) {
       scrollPrinterIntoView(printerId);
     }
@@ -11294,6 +11424,7 @@ export function PrintersPage() {
   const getGridClasses = () => {
     switch (cardSize) {
       case 1: return 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5'; // S: many small cards
+      case FARM_CARD_SIZE: return 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5';
       case 2: return 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3'; // M: medium cards
       case 3: return 'grid-cols-1 lg:grid-cols-2'; // L: large cards, 2 columns max
       case 4: return 'grid-cols-1'; // XL: single column, full width
@@ -11301,7 +11432,9 @@ export function PrintersPage() {
     }
   };
 
-  const cardSizeLabels = ['S', 'M', 'L', 'XL'];
+  const cardSizeOptions = pageView === 'camwall'
+    ? [{ label: 'S', size: 1, title: 'small' }, { label: 'M', size: 2, title: 'medium' }, { label: 'L', size: 3, title: 'large' }, { label: 'XL', size: 4, title: 'extraLarge' }]
+    : [{ label: 'XS', size: 1, title: 'small' }, { label: 'S', size: FARM_CARD_SIZE, title: 'small' }, { label: 'M', size: 2, title: 'medium' }, { label: 'L', size: 3, title: 'large' }, { label: 'XL', size: 4, title: 'extraLarge' }];
 
   // Increment version counter whenever a printer status cache entry is updated so
   // filteredPrinters re-computes reactively on WebSocket-driven status changes.
@@ -11700,8 +11833,7 @@ export function PrintersPage() {
 
       {/* Card size selector */}
       <div className={`flex h-8 items-center bg-bambu-dark rounded-lg border border-bambu-dark-tertiary ${inMenu ? 'w-full' : ''}`}>
-        {cardSizeLabels.map((label, index) => {
-          const size = index + 1;
+        {cardSizeOptions.map(({ label, size, title }, index) => {
           const isSelected = (pageView === 'camwall' ? camWallTileSize : cardSize) === size;
           return (
             <button
@@ -11719,13 +11851,14 @@ export function PrintersPage() {
               className={`h-full px-2 text-xs font-medium transition-colors ${inMenu ? 'flex-1' : ''} ${
                 index === 0 ? 'rounded-l-lg' : ''
               } ${
-                index === cardSizeLabels.length - 1 ? 'rounded-r-lg' : ''
+                index === cardSizeOptions.length - 1 ? 'rounded-r-lg' : ''
               } ${
                 isSelected
                   ? 'bg-bambu-green text-white'
                   : 'text-white hover:bg-bambu-dark-tertiary'
               }`}
-              title={t(`printers.${pageView === 'camwall' ? 'camWall.tileSize' : 'cardSize'}.${['small', 'medium', 'large', 'extraLarge'][index]}`)}
+              title={t(`printers.${pageView === 'camwall' ? 'camWall.tileSize' : 'cardSize'}.${title}`)}
+              aria-pressed={isSelected}
             >
               {label}
             </button>
