@@ -124,6 +124,16 @@ describe('PrintersPage — queue preheat on the card (#3839)', () => {
     expect((await screen.findByTestId('compact-preheat')).textContent).toMatch(/^Heat soak · 3:1\d left$/);
   });
 
+  it('new S view shows preheat job and stage, not the old completed print percentage', async () => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : null);
+    serve(preheat);
+    render(<PrintersPage />);
+    await waitFor(() => expect(screen.getByTestId('farm-status')).toHaveTextContent('Preheating'));
+    expect(screen.getByTestId('farm-print-name')).toHaveTextContent('window-vent plate 14');
+    expect(screen.getByTestId('farm-progress')).not.toHaveTextContent('%');
+    expect(screen.getByTestId('farm-progress').querySelector('[style*="width"]')).not.toBeNull();
+  });
+
   it('shows the finished printer as before without a heating job', async () => {
     serve(null);
     render(<PrintersPage />);

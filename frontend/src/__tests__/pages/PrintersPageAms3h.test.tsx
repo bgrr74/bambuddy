@@ -4,8 +4,8 @@
  * H3C's per-hotend external inputs 247-255 drawn compactly.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
-import { screen, waitFor, fireEvent } from '@testing-library/react';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { screen, waitFor, fireEvent, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { render } from '../utils';
 import { PrintersPage } from '../../pages/PrintersPage';
@@ -291,6 +291,33 @@ describe('PrintersPage - H3C empty slot fed from its external input (#3927)', ()
     );
   });
 
+  it('rack bypass spool visible even with external section hidden', async () => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : key === 'printerHiddenExternalSpools' ? '{"2":true}' : null);
+    try {
+      server.use(http.get('/api/v1/printers/:id/status', () => HttpResponse.json({ ...h3cStatus, vt_tray: tpuOnInput8 })));
+      render(<PrintersPage />);
+      const card = await screen.findByTestId('farm-card');
+      await within(card).findByText('AMS 3H');
+      expect(await within(card).findByText('TPU')).toBeInTheDocument();
+      expect(within(card).getByTestId('farm-rack-external')).toHaveTextContent('Ext');
+      expect(within(card).queryByTestId('farm-externals')).not.toBeInTheDocument();
+      expect(within(card).getAllByTestId('farm-slot')).toHaveLength(9);
+    } finally { vi.mocked(localStorage.getItem).mockReset(); }
+  });
+
+  it('do not show every unused H3C external input as a tile', async () => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : null);
+    try {
+      server.use(http.get('/api/v1/printers/:id/status', () => HttpResponse.json(h3cStatus)));
+      render(<PrintersPage />);
+      const card = await screen.findByTestId('farm-card');
+      await within(card).findByText('AMS 3H');
+      expect(within(card).getByText('All 9 external inputs are empty')).toBeInTheDocument();
+      expect(within(card).getAllByTestId('farm-slot')).toHaveLength(9);
+      expect(card.querySelectorAll('[data-active="true"]')).toHaveLength(0);
+    } finally { vi.mocked(localStorage.getItem).mockReset(); }
+  });
+
   it("shows the input's spool on the empty slot, marked Ext, in the slot's place", async () => {
     server.use(http.get('/api/v1/printers/:id/status', () => HttpResponse.json({ ...h3cStatus, vt_tray: tpuOnInput8 })));
 
@@ -370,6 +397,19 @@ describe('PrintersPage - H3C spool assigned to an empty dryer slot (#3892)', () 
       http.get('/api/v1/queue/', () => HttpResponse.json([])),
       http.get('/api/v1/inventory/assignments', () => HttpResponse.json([assignment(7), assignment(3)])),
     );
+  });
+
+  it('compact view keeps the assigned dryer spool visible without misreporting it as fed', async () => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : null);
+    try {
+      server.use(http.get('/api/v1/printers/:id/status', () => HttpResponse.json({ ...h3cStatus, ams: [slot4Empty] })));
+      render(<PrintersPage />);
+      const card = await screen.findByTestId('farm-card');
+      const pending = await within(card).findByRole('img', { name: /Slot 8.*TPU.*Not loaded/ });
+      expect(pending.querySelector('[data-pending-config="true"]')).not.toBeNull();
+      expect(within(card).getByRole('img', { name: /Slot 4 · Empty/ })).not.toHaveAccessibleName(/TPU/);
+      expect(pending).not.toHaveAccessibleName(/%/);
+    } finally { vi.mocked(localStorage.getItem).mockReset(); }
   });
 
   it('shows the dryer slot\'s spool as not loaded, with Unassign; a slot outside the dryer stays empty', async () => {

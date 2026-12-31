@@ -1,5 +1,5 @@
 /**
- * Tests for the metrics line on the size-S (compact) printer card (#2674).
+ * Tests for the metrics line on the size-XS (previously S, compact) printer card (#2674).
  *
  * Size S used to show a name, a connection pip and a progress bar — not enough
  * to answer "which printer finishes first", which is the whole point of a
@@ -8,9 +8,10 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { screen, within, waitFor } from '@testing-library/react';
+import { act, screen, within, waitFor } from '@testing-library/react';
+import { QueryClientProvider } from '@tanstack/react-query';
 import userEvent from '@testing-library/user-event';
-import { render } from '../utils';
+import { createTestQueryClient, render } from '../utils';
 import { PrintersPage } from '../../pages/PrintersPage';
 import { http, HttpResponse } from 'msw';
 import { server } from '../mocks/server';
@@ -72,9 +73,9 @@ function useStatus(status: Record<string, unknown>) {
   );
 }
 
-describe('PrintersPage — size S metrics line (#2674)', () => {
+describe('PrintersPage — size XS metrics line (#2674)', () => {
   beforeEach(() => {
-    // Size S. The card size is read from localStorage on first render — and
+    // Size XS (the former S). The card size is read from localStorage on first render — and
     // the test harness replaces localStorage with bare vi.fn() stubs
     // (setup.ts), so setItem is a no-op and getItem has to be taught the
     // value. Without this the page falls back to its size-M default and the
@@ -153,7 +154,7 @@ describe('PrintersPage — experimental farm card', () => {
     expect(within(card).getByTestId('farm-print-name')).toHaveTextContent('Farm print');
     expect(within(card).getByTestId('farm-progress')).toHaveTextContent('42%');
     expect(within(card).getByTestId('farm-metrics')).toHaveTextContent('120/267');
-    expect(within(card).getByTitle('PLA · 10%')).toBeInTheDocument();
+    expect(within(card).getByRole('img', { name: /Slot 1 · PLA · 10%/ })).toBeInTheDocument();
     // Unreported slots are unknown, not necessarily physically empty.
     expect(within(card).getAllByText('?')).toHaveLength(3);
   });
@@ -171,11 +172,149 @@ describe('PrintersPage — experimental farm card', () => {
     expect(within(card).getByTestId('farm-filaments')).toBeInTheDocument();
   });
 
+  it('does not claim 100% completion from a persisted plate gate', async () => {
+    useStatus({ ...idleStatus, awaiting_plate_clear: true });
+    server.use(http.get('/api/v1/printers/', () => HttpResponse.json(mockPrinters.map(p => ({ ...p, require_plate_clear: true })))));
+    render(<PrintersPage />);
+    const card = await screen.findByTestId('farm-card');
+    await waitFor(() => expect(within(card).getByTestId('farm-status')).toHaveTextContent(/plate confirmation/i));
+    expect(within(card).getByTestId('farm-progress')).not.toHaveTextContent('100%');
+  });
+
+  it.each([
+    ['FINISH', true, 100, 'Waiting for plate confirmation', '100%'],
+    ['FAILED', true, 42, /failed.*plate confirmation/i, '42%'],
+    ['IDLE', false, 0, /offline.*plate confirmation/i, ''],
+  ])('reports %s and a held plate honestly (connected=%s)', async (state, connected, progress, notice, shownProgress) => {
+    useStatus({ ...idleStatus, state, connected, progress, awaiting_plate_clear: true });
+    server.use(http.get('/api/v1/printers/', () => HttpResponse.json(mockPrinters.map(p => ({ ...p, require_plate_clear: true })))));
+    render(<PrintersPage />);
+    const card = await screen.findByTestId('farm-card');
+    await waitFor(() => expect(within(card).getByTestId('farm-status')).toHaveTextContent(notice));
+    if (shownProgress) expect(within(card).getByTestId('farm-progress')).toHaveTextContent(shownProgress);
+    else expect(within(card).getByTestId('farm-progress')).toBeEmptyDOMElement();
+    expect(screen.getByRole('button', { name: 'Mark plate as cleared' })).toBeEnabled();
+  });
+
+  it('uses the paused state and real progress without removing the fixed rows', async () => {
+    useStatus({ ...printingStatus, state: 'PAUSE' });
+    render(<PrintersPage />);
+    const card = await screen.findByTestId('farm-card');
+    await waitFor(() => expect(within(card).getByTestId('farm-status')).toHaveTextContent('Paused'));
+    expect(within(card).getByTestId('farm-progress')).toHaveTextContent('42%');
+    expect(within(card).getByTestId('farm-metrics')).toHaveTextContent('120/267');
+  });
+
+  it('shows an HMS problem rather than the ordinary printing label', async () => {
+    useStatus({ ...printingStatus, hms_errors: [{ code: '0x4057', attr: 0x03004057, severity: 1, full_code: '03004057', description: 'Z-axis step loss detected.' }] });
+    render(<PrintersPage />);
+    const card = await screen.findByTestId('farm-card');
+    await waitFor(() => expect(within(card).getByTestId('farm-status')).toHaveTextContent('Problem'));
+    expect(within(card).getByTestId('farm-progress')).toHaveTextContent('42%');
+  });
+
+  it('shows maintenance rather than stale printing info', async () => {
+    useStatus(printingStatus);
+    server.use(http.get('/api/v1/printers/', () => HttpResponse.json(mockPrinters.map(p => ({ ...p, is_active: false, maintenance_reason: 'Belt replacement' })))));
+    render(<PrintersPage />);
+    const card = await screen.findByTestId('farm-card');
+    await waitFor(() => expect(within(card).getByTestId('farm-status')).toHaveTextContent(/maintenance.*belt replacement/i));
+    expect(within(card).getByTestId('farm-progress')).toBeEmptyDOMElement();
+    expect(within(card).getByTestId('farm-metrics')).toBeEmptyDOMElement();
+  });
+
+  it('shows a printer with several AMS units including HT, and does not invent a fill level', async () => {
+    useStatus({ ...printingStatus, tray_now: 128, ams_mapping: [128], ams: [
+      { id: 0, tray: [{ id: 0, tray_type: 'PLA', tray_color: '00FF00FF', remain: 0 }] },
+      { id: 1, tray: [{ id: 0, tray_type: 'PETG', tray_color: 'FF0000FF', remain: -1 }] },
+      { id: 128, is_ams_ht: true, tray: [{ id: 0, tray_type: 'TPU', tray_color: '008080FF', remain: 32 }] },
+    ] });
+    render(<PrintersPage />);
+    const card = await screen.findByTestId('farm-card');
+    await waitFor(() => expect(within(card).getAllByTestId('farm-slot')).toHaveLength(9));
+    const slots = within(card).getAllByTestId('farm-slot');
+    expect(slots[0]).toHaveAccessibleName(/PLA · 0%/);
+    expect(slots[4]).toHaveAccessibleName(/PETG/);
+    expect(slots[4]).not.toHaveAccessibleName(/%/);
+    expect(slots[8]).toHaveAccessibleName(/TPU · 32%/);
+    expect(slots[8]).toHaveAttribute('data-active', 'true');
+    expect(slots[8]).toHaveTextContent('P1');
+  });
+
+  it('shows an external-only printer even with a stored hide-external preference', async () => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : key === 'printerHiddenExternalSpools' ? '{"1":true}' : null);
+    useStatus({ ...printingStatus, ams: [], tray_now: 254, vt_tray: [{ id: 254, tray_type: 'PETG', tray_color: '00FF00FF', remain: 60 }] });
+    render(<PrintersPage />);
+    const card = await screen.findByTestId('farm-card');
+    const external = await within(card).findByTestId('farm-externals');
+    expect(within(external).getByTestId('farm-slot')).toHaveAccessibleName(/PETG · 60%/);
+    expect(within(external).getByTestId('farm-slot')).toHaveAttribute('data-active', 'true');
+  });
+
+  it('selects only the active dual-nozzle external input', async () => {
+    useStatus({ ...printingStatus, tray_now: 254, active_extruder: 0, temperatures: { ...baseStatus.temperatures, nozzle_2: 220 },
+      vt_tray: [{ id: 255, tray_type: 'PLA', remain: 30 }, { id: 254, tray_type: 'PETG', remain: 50 }] });
+    render(<PrintersPage />);
+    const external = await screen.findByTestId('farm-externals');
+    const [left, right] = within(external).getAllByTestId('farm-slot');
+    expect(left).toHaveAccessibleName(/PETG · 50%/);
+    expect(left).not.toHaveAttribute('data-active');
+    expect(right).toHaveAccessibleName(/PLA · 30%/);
+    expect(right).toHaveAttribute('data-active', 'true');
+  });
+
+  it('keeps filament rows and suppresses stale live fill on a transition to offline or a partial frame', async () => {
+    const initial = { ...printingStatus, ams: [{ id: 0, tray: [{ id: 0, tray_type: 'PLA', remain: 20 }] }],
+      vt_tray: [{ id: 254, tray_type: 'PETG', remain: 60 }] };
+    useStatus(initial);
+    const queryClient = createTestQueryClient();
+    render(<QueryClientProvider client={queryClient}><PrintersPage /></QueryClientProvider>);
+    const card = await screen.findByTestId('farm-card');
+    await waitFor(() => expect(within(card).getAllByTestId('farm-slot')).toHaveLength(5));
+    const externals = within(card).getByTestId('farm-externals');
+    expect(within(externals).getByTestId('farm-slot')).toHaveAccessibleName(/60%/);
+    act(() => { queryClient.setQueryData(['printerStatus', 1], { ...idleStatus, connected: false, vt_tray: [], ams: [] }); });
+    await waitFor(() => expect(within(card).getByTestId('farm-status')).toHaveTextContent('Offline'));
+    expect(within(card).getAllByTestId('farm-slot')).toHaveLength(5);
+    expect(within(card).getByTestId('farm-externals')).toBe(externals);
+    expect(within(card).getByTestId('farm-progress')).toBeEmptyDOMElement();
+    expect(within(externals).getByTestId('farm-slot')).not.toHaveAccessibleName(/%/);
+    act(() => { queryClient.setQueryData(['printerStatus', 1], { ...idleStatus, connected: true, vt_tray: [], ams: [] }); });
+    await waitFor(() => expect(within(card).getByTestId('farm-status')).toHaveTextContent('Idle'));
+    expect(within(card).getAllByTestId('farm-slot')).toHaveLength(5);
+    expect(within(externals).getByTestId('farm-slot')).not.toHaveAccessibleName(/%/);
+  });
+
+  it('shows queue counts only on their own printer, without replacing the existing detail action', async () => {
+    const second = { ...mockPrinters[0], id: 2, name: 'P2S backup', serial_number: '00M09A350100002' };
+    useStatus(idleStatus);
+    server.use(
+      http.get('/api/v1/printers/', () => HttpResponse.json([...mockPrinters, second])),
+      http.get('/api/v1/queue/', ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        return HttpResponse.json(params.get('printer_id') === '1' && params.get('status') === 'pending'
+          ? [{ id: 10, printer_id: 1, status: 'pending' }, { id: 11, printer_id: 1, status: 'pending' }] : []);
+      }),
+    );
+    render(<PrintersPage />);
+    const printer1 = await screen.findByRole('button', { name: /2 prints? in queue/ });
+    expect(printer1.closest('#printer-card-1')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'P2S backup' }).closest('#printer-card-2')).not.toBeNull();
+    expect(screen.getAllByRole('button', { name: /prints? in queue/ })).toHaveLength(1);
+    const user = userEvent.setup();
+    await user.click(printer1);
+    expect(window.location.pathname).toBe('/queue');
+    expect(screen.queryByRole('button', { name: 'Back' })).not.toBeInTheDocument();
+    window.history.replaceState(null, '', '/');
+  });
+
   it('returns to the experimental size after drilling down into M', async () => {
     useStatus(idleStatus);
     const user = userEvent.setup();
     render(<PrintersPage />);
-    await user.click(await screen.findByTestId('farm-card'));
+    const printerName = await screen.findByRole('button', { name: 'X1 Carbon' });
+    printerName.focus();
+    await user.keyboard('{Enter}');
     expect(await screen.findByRole('button', { name: 'Back' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Back' }));
     expect(await screen.findByTestId('farm-card')).toBeInTheDocument();

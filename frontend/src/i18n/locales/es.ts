@@ -388,6 +388,7 @@ export default {
     },
     // Card size
     cardSize: {
+      extraSmall: 'Tarjetas extrapequeñas',
       small: 'Tarjetas pequeñas',
       medium: 'Tarjetas medianas',
       large: 'Tarjetas grandes',

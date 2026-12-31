@@ -97,6 +97,25 @@ describe('Cam Wall tile size', () => {
     expect(store.get('printerCardSize')).toBe('2');
   });
 
+  it.each([['1', 'XS'], ['1.5', 'S'], ['2', 'M'], ['3', 'L'], ['4', 'XL']])('restores persisted printer card size %s as %s', async (size, label) => {
+    store.set('printerCardSize', size);
+    render(<PrintersPage />);
+    await waitFor(() => expect(screen.getByRole('button', { name: label, pressed: true })).toBeInTheDocument());
+    expect(screen.getByTitle('Extra small cards')).toBeInTheDocument();
+    expect(screen.getByTitle('Small cards')).toBeInTheDocument();
+  });
+
+  it('keeps the new S card independent of Camera Wall sizing', async () => {
+    store.set('printerCardSize', '1.5');
+    store.set('printerPageView', 'camwall');
+    render(<PrintersPage />);
+    await waitFor(() => expect(grid()).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'XS' })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByTitle('Large tiles'));
+    expect(store.get('camWallTileSize')).toBe('3');
+    expect(store.get('printerCardSize')).toBe('1.5');
+  });
+
   it('opens with the size picked last time', async () => {
     store.set('printerPageView', 'camwall');
     store.set('camWallTileSize', '3');

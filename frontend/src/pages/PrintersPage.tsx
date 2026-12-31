@@ -2828,6 +2828,49 @@ function PrinterCard({
     }
   }, [status?.ams]);
   const amsData = (status?.ams && status.ams.length > 0) ? status.ams : cachedAmsData.current;
+  // Every card size uses the same slot assignments and fill precedence. Keep
+  // controls, hover cards and layout local to each view.
+  const slotFilament = (tray: AMSTray | undefined, amsId: number, slot: number) => {
+    const tag = (tray?.tray_uuid || tray?.tag_uid || getFallbackSpoolTag(printer.serial_number, amsId, slot)).toUpperCase();
+    const spoolmanFill = getSpoolmanFillLevel(linkedSpools?.[tag]);
+    const assignment = spoolmanEnabled && !spoolmanLoading
+      ? spoolmanSlotAssignments?.find(a => a.printer_id === printer.id && a.ams_id === amsId && a.tray_id === slot)
+      : undefined;
+    const slotSpool = assignment ? spoolmanSpools?.find(sp => sp.id === assignment.spoolman_spool_id) : undefined;
+    const inventoryAssignment = onGetAssignment?.(printer.id, amsId, slot);
+    const weightFill = (sp: InventorySpool | null | undefined) =>
+      sp && (sp.label_weight ?? 0) > 0 && sp.weight_used != null
+        ? Math.round(Math.max(0, (sp.label_weight ?? 0) - sp.weight_used) / (sp.label_weight ?? 1) * 100)
+        : null;
+    const slotSpoolFill = weightFill(slotSpool);
+    // An RFID spool the AMS still reads filament on wins over an inventory at 0% (#676, #3738).
+    const inventoryFill = inventoryFillOverAms(weightFill(inventoryAssignment?.spool), tray);
+    const hasFillLevel = tray?.tray_type && tray.remain >= 0;
+    const fill = spoolmanFill ?? slotSpoolFill ?? inventoryFill ?? (hasFillLevel ? tray.remain : null);
+    const fillSource = (spoolmanFill !== null || slotSpoolFill !== null) ? 'spoolman' as const
+      : inventoryFill !== null ? 'inventory' as const
+      : hasFillLevel ? 'ams' as const
+      : undefined;
+    return { tag, assignment, slotSpool, inventoryAssignment, fill, fillSource };
+  };
+  const visibleExternalTrays = (trays: AMSTray[], rack: boolean) => {
+    const assigned = (vt: AMSTray) => {
+      const slot = externalSlotIndex(vt.id ?? 254);
+      return spoolmanEnabled
+        ? !!spoolmanSlotAssignments?.some(a => a.printer_id === printer.id && a.ams_id === EXTERNAL_AMS_ID && a.tray_id === slot)
+        : !!onGetAssignment?.(printer.id, EXTERNAL_AMS_ID, slot);
+    };
+    return rack
+      ? trays.filter(vt => vt.tray_type || assigned(vt)).sort((a, b) => (b.id ?? 254) - (a.id ?? 254))
+      : [...trays].sort((a, b) => (a.id ?? 254) - (b.id ?? 254));
+  };
+  // Preserve the external input topology through a disconnect just as the
+  // AMS topology is preserved. Never present cached percentages as live.
+  const cachedExternalTrays = useRef<AMSTray[]>([]);
+  useEffect(() => {
+    if (status?.connected && status.vt_tray?.length) cachedExternalTrays.current = status.vt_tray;
+  }, [status?.connected, status?.vt_tray]);
+  const farmExternalTrays = status?.vt_tray?.length ? status.vt_tray : cachedExternalTrays.current;
   // #2532: the K-profile line only exists on slots the printer has actually
   // calibrated. The AMS units and the external-spool group are flex siblings in
   // one row, so on a card that shows a value anywhere, the slots without one
@@ -2880,6 +2923,11 @@ function PrinterCard({
   //   previousTray = the slot that ran out
   // With AMS Filament Backup the firmware advances to the next compatible slot,
   // so these are often different — the graphic highlights the expected one.
+  const isDualNozzle = printer.nozzle_count === 2 || status?.temperatures?.nozzle_2 !== undefined;
+  const isExternalActive = (trayId: number, rack: boolean) =>
+    isDualNozzle && !rack && effectiveTrayNow === 254
+      ? (trayId === 254 && status?.active_extruder === 1) || (trayId === 255 && status?.active_extruder === 0)
+      : effectiveTrayNow === trayId;
   const expectedTray = status?.expected_tray ?? null;
   const previousTray = status?.previous_tray ?? null;
   const trayLayout = useMemo(() => trayLayoutOf(status?.ams, status?.vt_tray), [status?.ams, status?.vt_tray]);
@@ -2986,6 +3034,8 @@ function PrinterCard({
     select: (archives) => archives.find((a) => a.printer_id === printer.id),
   });
   const isPrintingOrPaused = status?.state === 'RUNNING' || status?.state === 'PAUSE';
+  const activeMapping: number[] = isPrintingOrPaused && Array.isArray(status?.ams_mapping) ? status.ams_mapping : [];
+  const cardHasProblem = status?.state === 'FAILED' || (status?.hms_errors ? filterKnownHMSErrors(status.hms_errors).length > 0 : false);
   const needsPlateClear = requirePlateClear && status?.awaiting_plate_clear === true;
   const queuePreheat = status?.queue_preheat ?? null;
   const soakSecondsLeft = useSoakSecondsLeft(queuePreheat);
@@ -4879,7 +4929,12 @@ function PrinterCard({
               <div className="min-w-0 flex-1">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2">
-                    <h3 className={`font-semibold text-white ${getTitleSize()}`} title={farmCard ? printer.name : undefined}>{printer.name}</h3>
+                    <h3 className={`font-semibold text-white ${getTitleSize()}`} title={farmCard ? printer.name : undefined}>
+                      {farmCard && !selectionMode ? (
+                        <button type="button" className="block max-w-full truncate text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-bambu-green"
+                          onClick={() => onOpenCompactCard?.(printer.id)}>{printer.name}</button>
+                      ) : printer.name}
+                    </h3>
                     {/* Connection indicator dot for compact mode */}
                     {viewMode === 'compact' && (() => {
                       const hmsErrors = status?.connected && status.hms_errors ? filterKnownHMSErrors(status.hms_errors) : [];
@@ -5287,64 +5342,78 @@ function PrinterCard({
         {farmCard ? (() => {
           const live = !!status?.connected && printer.is_active !== false;
           const active = live && isPrintingOrPaused;
-          const preheat = live && !active ? queuePreheat : null;
-          const failed = live && status?.state === 'FAILED';
-          const problem = live && (status?.hms_errors ? filterKnownHMSErrors(status.hms_errors).length > 0 : false);
           const held = showClearPlateButton;
+          const preheat = live && !active && !held ? queuePreheat : null;
+          const failed = live && status?.state === 'FAILED';
+          const problem = live && cardHasProblem;
           const name = active ? activePrintName : preheat ? preheat.job_name
-            : held ? retainedPrintJob?.name
+            : held && retainedPrintJob ? retainedPrintJob.name
             : failed && status?.current_print ? formatPrintName(status.subtask_name || status.current_print, status.gcode_file, t, activePlateLabel) : null;
-          const notice = printer.is_active === false
+          const plateNotice = t('queue.timeline.waitingForPlateConfirmation');
+          const primaryNotice = printer.is_active === false
             ? [t('printers.maintenance.pillLabel'), printer.maintenance_reason].filter(Boolean).join(': ')
-            : held ? t('queue.timeline.waitingForPlateConfirmation')
             : !live ? t(`printers.connection.${connectionState === 'connected' ? 'pending' : connectionState}`)
             : failed ? t('printers.status.failed')
             : problem ? t('printers.status.problem')
+            : held ? plateNotice
             : preheat ? preheatStageLabel(preheat, t)
             : getStatusDisplay(status?.state, status?.stg_cur_name, t);
+          // The plate gate can survive a cancellation, failure, restart or
+          // power-off. It is not proof of a completed print.
+          const notice = held && primaryNotice !== plateNotice ? `${primaryNotice} · ${plateNotice}` : primaryNotice;
           const progress = preheat && status ? preheatProgress(preheat, status.temperatures, soakSecondsLeft)
-            : active || failed ? status?.progress : held && live ? 100 : null;
+            : active || failed || (live && held && status?.state === 'FINISH' && status.progress === 100) ? status?.progress : null;
           const percent = progress != null && Number.isFinite(progress) ? Math.max(0, Math.min(100, progress)) : null;
-          const noticeColor = failed || problem ? 'text-red-600 dark:text-red-400'
-            : held || status?.state === 'PAUSE' || preheat ? 'text-amber-600 dark:text-amber-400' : 'text-bambu-gray';
-          const barColor = failed || problem ? 'bg-status-error' : preheat ? 'bg-orange-400'
+          const noticeColor = problem ? 'text-red-600 dark:text-red-400'
+            : printer.is_active === false || held || status?.state === 'PAUSE' || preheat ? 'text-amber-600 dark:text-amber-400' : 'text-bambu-gray';
+          const barColor = problem ? 'bg-status-error' : preheat ? 'bg-orange-400'
             : status?.state === 'PAUSE' ? 'bg-status-warning' : 'bg-bambu-green';
+          const farmLayout = trayLayoutOf(amsData, farmExternalTrays);
+          const externalLabel = (trayId: number) => externalSlotName(externalSlots, trayId) || (farmLayout.rack
+            ? rackExternalLabel(trayId) : isDualNozzle ? t(trayId === 254 ? 'printers.extL' : 'printers.extR') : t('printers.external'));
+          const externalNumber = (trayId: number) => farmLayout.rack
+            ? externalHotend(trayId) + 1 : isDualNozzle ? (trayId === 254 ? 'L' : 'R') : externalSlotIndex(trayId) + 1;
           // Read-only tiles; detailed configuration and all controls remain in M.
-          // Same priority as the expanded card: Spoolman, inventory, AMS.
-          const renderSlot = (tray: AMSTray | undefined, amsId: number, slot: number, globalId: number, label?: string) => {
+          const renderSlot = ({
+            tray, amsId, slot, globalId, slotNumber, label, inDryer = false, bypass = false, placement,
+          }: {
+            tray: AMSTray | undefined; amsId: number; slot: number; globalId: number;
+            slotNumber: number | string; label: string; inDryer?: boolean; bypass?: boolean;
+            placement?: React.CSSProperties;
+          }) => {
             const empty = !tray?.tray_type;
-            const tag = (tray?.tray_uuid || tray?.tag_uid || getFallbackSpoolTag(printer.serial_number, amsId, slot)).toUpperCase();
-            const inventory = onGetAssignment?.(printer.id, amsId, slot)?.spool;
-            const assigned = spoolmanEnabled && !spoolmanLoading ? spoolmanSlotAssignments?.find(a => a.printer_id === printer.id && a.ams_id === amsId && a.tray_id === slot) : undefined;
-            const assignedSpool = assigned ? spoolmanSpools?.find(sp => sp.id === assigned.spoolman_spool_id) : undefined;
-            const weightFill = (sp: { label_weight?: number | null; weight_used?: number | null } | null | undefined) =>
-              sp?.label_weight && sp.label_weight > 0 && sp.weight_used != null
-                ? Math.round(Math.max(0, sp.label_weight - sp.weight_used) / sp.label_weight * 100) : null;
-            const rawFill = getSpoolmanFillLevel(linkedSpools?.[tag]) ?? weightFill(assignedSpool)
-              ?? inventoryFillOverAms(weightFill(inventory), tray) ?? (tray && tray.remain >= 0 ? tray.remain : null);
-            const fill = !empty && live && rawFill != null && Number.isFinite(rawFill) ? Math.min(100, Math.max(0, rawFill)) : null;
-            const material = tray?.tray_type || t(getEmptySlotKind(tray) === 'reset' ? 'ams.slotUnconfigured' : 'ams.slotEmpty');
-            const title = [label, material, fill != null ? `${fill}%` : null].filter(Boolean).join(' · ');
-            const isExternal = amsId === EXTERNAL_AMS_ID;
-            const dualExternal = isExternal && !trayLayout.rack && (printer.nozzle_count === 2 || status?.temperatures?.nozzle_2 !== undefined) && effectiveTrayNow === 254;
-            const selected = live && !empty && (dualExternal
-              ? (globalId === 254 && status?.active_extruder === 1) || (globalId === 255 && status?.active_extruder === 0)
-              : effectiveTrayNow === globalId || tray?.in_hotend === true);
-            const mappingIndex = active && Array.isArray(status?.ams_mapping) ? status.ams_mapping.indexOf(globalId) : -1;
-            const expected = live && expectedTray === globalId;
-            const ranOut = live && previousTray === globalId;
+            const emptyKind = getEmptySlotKind(tray);
+            const { slotSpool, inventoryAssignment, fill: rawFill } = slotFilament(tray, amsId, slot);
+            const pending = empty ? pendingSlotSpool(emptyKind, spoolmanEnabled ? slotSpool : inventoryAssignment?.spool, undefined, inDryer) : null;
+            const slotLive = live && (amsId === EXTERNAL_AMS_ID ? !!status?.vt_tray?.length : !!status?.ams?.length);
+            const fill = !empty && slotLive && rawFill != null && Number.isFinite(rawFill) ? Math.min(100, Math.max(0, rawFill)) : null;
+            const material = tray?.tray_type || pending?.material || t(emptyKind === 'reset' ? 'ams.slotUnconfigured' : 'ams.slotEmpty');
+            const selected = slotLive && !empty && (amsId === EXTERNAL_AMS_ID ? isExternalActive(globalId, farmLayout.rack) : effectiveTrayNow === globalId);
+            const mappingIndex = slotLive && active ? activeMapping.indexOf(globalId) : -1;
+            const expected = slotLive && expectedTray === globalId;
+            const ranOut = slotLive && previousTray === globalId;
+            const details = [
+              label, pending?.label || material, fill != null ? `${fill}%` : null,
+              pending ? t(pending.notLoaded ? 'printers.drying.notLoadedTitle' : 'ams.assignedNotConfigured') : null,
+              bypass ? t('printers.rackSlotExternal', { label: rackExternalLabel(globalId) }) : null,
+              expected ? t('printers.expectedSlot.title') : null,
+              mappingIndex >= 0 ? t('printers.activeJobSlot.title', { n: mappingIndex + 1 }) : null,
+            ].filter(Boolean).join(' · ');
             return (
-              <div key={globalId} title={title} className={`relative min-w-0 rounded-lg bg-bambu-dark-secondary p-1 text-center ${expected ? 'ring-2 ring-amber-400' : ranOut ? 'ring-2 ring-red-500/60' : selected ? 'ring-2 ring-bambu-green' : ''} ${!live || empty ? 'opacity-50' : ''}`}>
-                {mappingIndex >= 0 && <span className="absolute top-0.5 right-0.5 rounded px-0.5 text-[8px] leading-none bg-bambu-green text-bambu-dark" title={t('printers.activeJobSlot.title', { n: mappingIndex + 1 })}>P{mappingIndex + 1}</span>}
-                <FilamentSlotCircle trayColor={live ? tray?.tray_color : null} trayType={tray?.tray_type} isEmpty={empty} emptyKind={getEmptySlotKind(tray)} slotNumber={slot + 1} />
-                <div className="truncate text-[10px] font-medium text-white">{material}</div>
+              <div key={globalId} title={details} role="img" aria-label={details} data-testid="farm-slot" data-active={selected ? 'true' : undefined} style={placement}
+                className={`relative h-12 min-w-0 rounded-lg bg-bambu-dark-secondary p-1 text-center ${expected ? 'ring-2 ring-amber-400' : ranOut ? 'ring-2 ring-red-500/60' : selected ? 'ring-2 ring-bambu-green' : ''} ${!slotLive || (empty && !pending) ? 'opacity-50' : ''}`}>
+                {bypass && <span className="absolute top-0.5 left-0.5 rounded px-0.5 text-[8px] leading-none bg-bambu-dark-tertiary" data-testid="farm-rack-external">{t('printers.ext')}</span>}
+                {expected && !bypass && <span className="absolute top-0.5 left-0.5 rounded px-0.5 text-[8px] leading-none bg-amber-400 text-bambu-dark">↓</span>}
+                {mappingIndex >= 0 && <span className="absolute top-0.5 right-0.5 rounded px-0.5 text-[8px] leading-none bg-bambu-green text-bambu-dark">P{mappingIndex + 1}</span>}
+                <FilamentSlotCircle trayColor={slotLive ? tray?.tray_color : null} trayType={tray?.tray_type} isEmpty={empty} emptyKind={emptyKind} pendingColor={slotLive ? pending?.colorHex : null} slotNumber={slotNumber} />
+                <div className="truncate text-[10px] leading-tight font-medium text-white">{material}</div>
                 <div className="mt-1 h-1.5 rounded-full overflow-hidden bg-bambu-dark-tertiary">
                   {fill != null && <div className="h-full rounded-full" style={{ width: `${fill}%`, backgroundColor: getFillBarColor(fill) }} />}
                 </div>
               </div>
             );
           };
-          const externals = status?.vt_tray ?? [];
+          const shownExternals = visibleExternalTrays(farmExternalTrays, farmLayout.rack);
           const showExternals = !externalSpoolHidden || amsData.length === 0;
           return (
             <div className="min-w-0" data-testid="farm-card">
@@ -5376,21 +5445,47 @@ function PrinterCard({
                 {amsData.map(ams => {
                   const label = amsLabels?.[ams.id] || getAmsLabel(ams.id, ams.ams_type);
                   const count = amsUnitSlotCount(ams);
+                  const rack = isRackAms(layoutAmsType(farmLayout, ams.id));
                   return (
                     <div key={ams.id}>
                       <div className="h-4 truncate text-[11px] font-medium text-white" title={label}>{label}</div>
-                      <div className="grid gap-1 rounded-lg bg-bambu-dark p-1" style={{ gridTemplateColumns: `repeat(${Math.min(4, count)}, minmax(0, 1fr))` }}>
-                        {Array.from({ length: count }, (_, slot) => renderSlot(trayForSlot(ams.tray, slot), ams.id, slot, getGlobalTrayId(ams.id, slot, false, ams.ams_type)))}
+                      <div className="grid gap-1 rounded-lg bg-bambu-dark p-1" style={{ gridTemplateColumns: `repeat(${rack ? rackSlotGridColumns(count) : Math.min(4, count)}, minmax(0, 1fr))` }}>
+                        {Array.from({ length: count }, (_, slot) => {
+                          const tray = isAmsHtUnit(ams.id) ? ams.tray[0] : trayForSlot(ams.tray, slot);
+                          const slotId = isAmsHtUnit(ams.id) ? tray?.id ?? 0 : slot;
+                          const bypass = rack && getEmptySlotKind(tray) === 'physical'
+                            ? rackExternalForSlot(farmExternalTrays, slot) : undefined;
+                          const placement = rack ? rackSlotGridPlacement(slot + 1) : undefined;
+                          const slotLabel = `${label} · ${t('printers.drying.slotN', { slot: slot + 1 })}`;
+                          if (bypass) {
+                            const trayId = bypass.id ?? 254;
+                            return renderSlot({ tray: bypass, amsId: EXTERNAL_AMS_ID, slot: externalSlotIndex(trayId),
+                              globalId: trayId, slotNumber: slot + 1, label: slotLabel, bypass: true, placement });
+                          }
+                          return renderSlot({ tray, amsId: ams.id, slot: slotId,
+                            globalId: getGlobalTrayId(ams.id, slotId, false, ams.ams_type), slotNumber: slot + 1,
+                            label: slotLabel, inDryer: isDryerSlot(ams, slotId), placement });
+                        })}
                       </div>
                     </div>
                   );
                 })}
-                {showExternals && externals.length > 0 && (
-                  <div>
+                {showExternals && farmExternalTrays.length > 0 && (
+                  <div data-testid="farm-externals">
                     <div className="h-4 truncate text-[11px] font-medium text-white">{t('printers.external')}</div>
-                    <div className="grid grid-cols-4 gap-1 rounded-lg bg-bambu-dark p-1">
-                      {externals.map(tray => renderSlot(tray, EXTERNAL_AMS_ID, externalSlotIndex(tray.id ?? 254), tray.id ?? 254, externalSlotName(externalSlots, tray.id ?? 254)))}
-                    </div>
+                    {shownExternals.length === 0 ? (
+                      <div className="flex h-14 items-center rounded-lg bg-bambu-dark p-1 text-[10px] text-bambu-gray">
+                        {t('printers.externalInputsEmpty', { count: farmExternalTrays.length })}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-4 gap-1 rounded-lg bg-bambu-dark p-1">
+                        {shownExternals.map(tray => {
+                          const trayId = tray.id ?? 254;
+                          return renderSlot({ tray, amsId: EXTERNAL_AMS_ID, slot: externalSlotIndex(trayId),
+                            globalId: trayId, slotNumber: externalNumber(trayId), label: externalLabel(trayId) });
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -5452,8 +5547,7 @@ function PrinterCard({
             {/* Compact: Simple status bar */}
             {viewMode === 'compact' ? (
               (() => {
-                const hmsErrors = status.hms_errors ? filterKnownHMSErrors(status.hms_errors) : [];
-                const hasProblem = status.state === 'FAILED' || hmsErrors.length > 0;
+                const hasProblem = cardHasProblem;
                 const compactProgress = status.state === 'RUNNING' || status.state === 'PAUSE'
                   ? Math.max(0, Math.min(100, status.progress || 0))
                   : showClearPlateButton
@@ -6595,7 +6689,6 @@ function PrinterCard({
               // row either — both read through canHideExternalSpool.
               const canHideExternalSpool = amsData.length > 0 && status.vt_tray.length > 0;
               const showExternalSpool = !(canHideExternalSpool && externalSpoolHidden);
-              const isDualNozzle = printer.nozzle_count === 2 || status?.temperatures?.nozzle_2 !== undefined;
               const bodyScale = CARD_BODY_SCALE[cardSize] ?? 1;
               // Rounded because 11 * 1.2 is 13.200000000000001 in binary
               // floating point, and that lands verbatim in the DOM.
@@ -6625,15 +6718,6 @@ function PrinterCard({
               const rackSlotGridStyle = (columns: number): React.CSSProperties => ({
                 gridTemplateColumns: `repeat(${columns}, minmax(calc(${slotMinWidth} / 2), 1fr))`,
               });
-              // #1762 (comment 2): while a print is running/paused, overlay a small
-              // "P1 / P2 / P3" pill on each slot referenced by the active print's
-              // mapping. Catches the reporter's scenario — "any X1C" queue job
-              // staged to a printer with mismatched filament: the wrong-slot pill
-              // is visible the instant printing starts.
-              const isPrintingForMapping = status.state === 'RUNNING' || status.state === 'PAUSE';
-              const activeMapping: number[] = isPrintingForMapping && Array.isArray(status.ams_mapping)
-                ? status.ams_mapping
-                : [];
               const getAmsCardStyle = (slotCount: number, gaps?: number): React.CSSProperties => {
                 const boundedSlotCount = Math.max(1, slotCount);
                 const gapCount = gaps ?? Math.max(0, boundedSlotCount - 1);
@@ -6651,10 +6735,7 @@ function PrinterCard({
                               // On dual-nozzle (H2C/H2D), tray_now=254 means "external spool"
                               // generically — use active_extruder to determine L vs R:
                               // extruder 1=left → Ext-L (id=254), extruder 0=right → Ext-R (id=255)
-                              const isExtActive = isDualNozzle && effectiveTrayNow === 254
-                                ? (extTrayId === 254 && status.active_extruder === 1) ||
-                                  (extTrayId === 255 && status.active_extruder === 0)
-                                : effectiveTrayNow === extTrayId;
+                              const isExtActive = isExternalActive(extTrayId, trayLayout.rack);
                               const slotTrayId = externalSlotIndex(extTrayId); // 0 or 1
                               const extName = externalSlotName(externalSlots, extTrayId);
                               const extLabel = extName ?? (trayLayout.rack
@@ -6695,35 +6776,10 @@ function PrinterCard({
                                 ? extSlotPreset?.preset_name
                                 : undefined;
 
-                              const extTrayTag = (extTray.tray_uuid || extTray.tag_uid || getFallbackSpoolTag(printer.serial_number, 255, slotTrayId))?.toUpperCase();
-                              const extLinkedSpool = extTrayTag ? linkedSpools?.[extTrayTag] : undefined;
-                              const extSpoolmanFill = getSpoolmanFillLevel(extLinkedSpool);
-                              const extInventoryAssignment = onGetAssignment?.(printer.id, 255, slotTrayId);
-                              const extInventoryFill = (() => {
-                                const sp = extInventoryAssignment?.spool;
-                                if (sp && sp.label_weight > 0 && sp.weight_used != null) {
-                                  return Math.round(Math.max(0, sp.label_weight - sp.weight_used) / sp.label_weight * 100);
-                                }
-                                return null;
-                              })();
-                              const extHasFillLevel = extTray.tray_type && extTray.remain >= 0;
-                              // An RFID spool the AMS still reads filament on wins over an inventory at 0% (#676, #3738)
-                              const extResolvedInventoryFill = inventoryFillOverAms(extInventoryFill, extTray);
-                              // Slot-assigned-only fill (when spool has no NFC tag but is slot-assigned)
-                              const extSlotAssignmentForFill = spoolmanEnabled && !spoolmanLoading
-                                ? spoolmanSlotAssignments?.find(a => a.printer_id === printer.id && a.ams_id === 255 && a.tray_id === slotTrayId)
-                                : undefined;
-                              const extSlotSpoolForFill = extSlotAssignmentForFill
-                                ? spoolmanSpools?.find(s => s.id === extSlotAssignmentForFill.spoolman_spool_id)
-                                : undefined;
-                              const extSlotSpoolFill = (extSlotSpoolForFill && (extSlotSpoolForFill.label_weight ?? 0) > 0)
-                                ? Math.round(Math.max(0, (extSlotSpoolForFill.label_weight ?? 0) - extSlotSpoolForFill.weight_used) / (extSlotSpoolForFill.label_weight ?? 1) * 100)
-                                : null;
-                              const extEffectiveFill = extSpoolmanFill ?? extSlotSpoolFill ?? extResolvedInventoryFill ?? (extHasFillLevel ? extTray.remain : null);
-                              const extFillSource = (extSpoolmanFill !== null || extSlotSpoolFill !== null) ? 'spoolman' as const
-                                : extResolvedInventoryFill !== null ? 'inventory' as const
-                                : extHasFillLevel ? 'ams' as const
-                                : undefined;
+                              const {
+                                tag: extTrayTag, assignment: extSlotAssignmentForFill, slotSpool: extSlotSpoolForFill,
+                                inventoryAssignment: extInventoryAssignment, fill: extEffectiveFill, fillSource: extFillSource,
+                              } = slotFilament(extTray, EXTERNAL_AMS_ID, slotTrayId);
 
                               const extFilamentData = {
                                 vendor: (isBambuLabSpool(extTray) ? 'Bambu Lab' : 'Generic') as 'Bambu Lab' | 'Generic',
@@ -7190,7 +7246,6 @@ function PrinterCard({
                               {slotIndexes.map((slotIdx) => {
                                 // Find tray data for this slot (may be undefined if data incomplete)
                                 const tray = trayForSlot(ams.tray, slotIdx);
-                                const hasFillLevel = tray?.tray_type && tray.remain >= 0;
                                 const isEmpty = !tray?.tray_type;
                                 const emptyKind = getEmptySlotKind(tray);
                                 // Check if this is the currently loaded tray
@@ -7212,35 +7267,10 @@ function PrinterCard({
                                   ? slotPreset?.preset_name
                                   : undefined;
 
-                                // Fill level fallback chain: Spoolman → Inventory → AMS remain
-                                const trayTag = (tray?.tray_uuid || tray?.tag_uid || getFallbackSpoolTag(printer.serial_number, ams.id, slotIdx))?.toUpperCase();
-                                const linkedSpool = trayTag ? linkedSpools?.[trayTag] : undefined;
-                                const spoolmanFill = getSpoolmanFillLevel(linkedSpool);
-                                // Slot-assigned-only spool fill (no tag link required)
-                                const slotAssignmentForFill = spoolmanEnabled && !spoolmanLoading
-                                  ? spoolmanSlotAssignments?.find(a => a.printer_id === printer.id && a.ams_id === ams.id && a.tray_id === slotIdx)
-                                  : undefined;
-                                const slotSpoolForFill = slotAssignmentForFill
-                                  ? spoolmanSpools?.find(s => s.id === slotAssignmentForFill.spoolman_spool_id)
-                                  : undefined;
-                                const slotSpoolFill = (slotSpoolForFill && (slotSpoolForFill.label_weight ?? 0) > 0)
-                                  ? Math.round(Math.max(0, (slotSpoolForFill.label_weight ?? 0) - slotSpoolForFill.weight_used) / (slotSpoolForFill.label_weight ?? 1) * 100)
-                                  : null;
-                                const inventoryAssignment = onGetAssignment?.(printer.id, ams.id, slotIdx);
-                                const inventoryFill = (() => {
-                                  const sp = inventoryAssignment?.spool;
-                                  if (sp && sp.label_weight > 0 && sp.weight_used != null) {
-                                    return Math.round(Math.max(0, sp.label_weight - sp.weight_used) / sp.label_weight * 100);
-                                  }
-                                  return null;
-                                })();
-                                // An RFID spool the AMS still reads filament on wins over an inventory at 0% (#676, #3738)
-                                const resolvedInventoryFill = inventoryFillOverAms(inventoryFill, tray);
-                                const effectiveFill = spoolmanFill ?? slotSpoolFill ?? resolvedInventoryFill ?? (hasFillLevel ? tray.remain : null);
-                                const fillSource = (spoolmanFill !== null || slotSpoolFill !== null) ? 'spoolman' as const
-                                  : resolvedInventoryFill !== null ? 'inventory' as const
-                                  : hasFillLevel ? 'ams' as const
-                                  : undefined;
+                                const {
+                                  tag: trayTag, assignment: slotAssignmentForFill, slotSpool: slotSpoolForFill,
+                                  inventoryAssignment, fill: effectiveFill, fillSource,
+                                } = slotFilament(tray, ams.id, slotIdx);
 
                                 // Build filament data for hover card
                                 const filamentData = tray?.tray_type ? {
@@ -7517,7 +7547,6 @@ function PrinterCard({
                     {htAms.map((ams) => {
                       const sideBadge = amsSideBadge(ams.id, amsExtruderMap, amsSwitchInlet, ftsInstalled);
                       const tray = ams.tray[0];
-                      const hasFillLevel = tray?.tray_type && tray.remain >= 0;
                       const isEmpty = !tray?.tray_type;
                       const emptyKind = getEmptySlotKind(tray);
                       // Check if this is the currently loaded tray
@@ -7538,35 +7567,10 @@ function PrinterCard({
                         : undefined;
                       const htSlotId = tray?.id ?? 0;
 
-                        // Fill level fallback chain: Spoolman → Inventory → AMS remain
-                        const htTrayTag = (tray?.tray_uuid || tray?.tag_uid || getFallbackSpoolTag(printer.serial_number, ams.id, htSlotId))?.toUpperCase();
-                        const htLinkedSpool = htTrayTag ? linkedSpools?.[htTrayTag] : undefined;
-                        const htSpoolmanFill = getSpoolmanFillLevel(htLinkedSpool);
-                        const htInventoryAssignment = onGetAssignment?.(printer.id, ams.id, htSlotId);
-                        const htInventoryFill = (() => {
-                          const sp = htInventoryAssignment?.spool;
-                          if (sp && sp.label_weight > 0 && sp.weight_used != null) {
-                            return Math.round(Math.max(0, sp.label_weight - sp.weight_used) / sp.label_weight * 100);
-                          }
-                          return null;
-                        })();
-                        // An RFID spool the AMS still reads filament on wins over an inventory at 0% (#676, #3738)
-                        const htResolvedInventoryFill = inventoryFillOverAms(htInventoryFill, tray);
-                        // Slot-assigned-only fill (when spool has no NFC tag but is slot-assigned)
-                        const htSlotAssignmentForFill = spoolmanEnabled && !spoolmanLoading
-                          ? spoolmanSlotAssignments?.find(a => a.printer_id === printer.id && a.ams_id === ams.id && a.tray_id === htSlotId)
-                          : undefined;
-                        const htSlotSpoolForFill = htSlotAssignmentForFill
-                          ? spoolmanSpools?.find(s => s.id === htSlotAssignmentForFill.spoolman_spool_id)
-                          : undefined;
-                        const htSlotSpoolFill = (htSlotSpoolForFill && (htSlotSpoolForFill.label_weight ?? 0) > 0)
-                          ? Math.round(Math.max(0, (htSlotSpoolForFill.label_weight ?? 0) - htSlotSpoolForFill.weight_used) / (htSlotSpoolForFill.label_weight ?? 1) * 100)
-                          : null;
-                        const htEffectiveFill = htSpoolmanFill ?? htSlotSpoolFill ?? htResolvedInventoryFill ?? (hasFillLevel ? tray.remain : null);
-                        const htFillSource = (htSpoolmanFill !== null || htSlotSpoolFill !== null) ? 'spoolman' as const
-                          : htResolvedInventoryFill !== null ? 'inventory' as const
-                          : hasFillLevel ? 'ams' as const
-                          : undefined;
+                        const {
+                          tag: htTrayTag, assignment: htSlotAssignmentForFill, slotSpool: htSlotSpoolForFill,
+                          inventoryAssignment: htInventoryAssignment, fill: htEffectiveFill, fillSource: htFillSource,
+                        } = slotFilament(tray, ams.id, htSlotId);
 
                         // Build filament data for hover card
                         const filamentData = tray?.tray_type ? {
@@ -7966,15 +7970,7 @@ function PrinterCard({
                           assigned keeps its tile, so the assignment stays visible and
                           can be undone. */}
                       {status.vt_tray.length > 0 && showExternalSpool && (() => {
-                        const rackExternalAssigned = (vt: AMSTray) => {
-                          const slot = externalSlotIndex(vt.id ?? 254);
-                          return spoolmanEnabled
-                            ? !!spoolmanSlotAssignments?.some(a => a.printer_id === printer.id && a.ams_id === 255 && a.tray_id === slot)
-                            : !!onGetAssignment?.(printer.id, 255, slot);
-                        };
-                        const shownExternals = trayLayout.rack
-                          ? [...status.vt_tray].filter((vt) => vt.tray_type || rackExternalAssigned(vt)).sort((a, b) => (b.id ?? 254) - (a.id ?? 254))
-                          : [...status.vt_tray].sort((a, b) => (a.id ?? 254) - (b.id ?? 254));
+                        const shownExternals = visibleExternalTrays(status.vt_tray, trayLayout.rack);
                         // The label an input has without a user-given name (#3874).
                         const defaultExternalLabel = (trayId: number) => trayLayout.rack
                           ? rackExternalLabel(trayId)
@@ -10960,7 +10956,7 @@ export function PrintersPage() {
     const saved = localStorage.getItem('camWallStatusMode');
     return saved === 'off' || saved === 'compact' || saved === 'full' ? saved : 'full';
   });
-  // Derive viewMode from cardSize: S=compact, M/L/XL=expanded
+  // XS and S are compact; M/L/XL are expanded.
   const viewMode: ViewMode = cardSize === 1 || cardSize === FARM_CARD_SIZE ? 'compact' : 'expanded';
   const compactReturnSize = useRef(1);
   const [compactDrilldownPrinterId, setCompactDrilldownPrinterId] = useState<number | null>(null);
@@ -11420,10 +11416,10 @@ export function PrintersPage() {
     localStorage.setItem('printerSortAsc', String(newAsc));
   };
 
-  // Grid classes based on card size (1=small, 2=medium, 3=large, 4=xl)
+  // Grid classes based on the saved card size (1=XS, 1.5=S, 2=M, 3=L, 4=XL).
   const getGridClasses = () => {
     switch (cardSize) {
-      case 1: return 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5'; // S: many small cards
+      case 1: return 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5'; // XS: many small cards
       case FARM_CARD_SIZE: return 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5';
       case 2: return 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3'; // M: medium cards
       case 3: return 'grid-cols-1 lg:grid-cols-2'; // L: large cards, 2 columns max
@@ -11434,7 +11430,7 @@ export function PrintersPage() {
 
   const cardSizeOptions = pageView === 'camwall'
     ? [{ label: 'S', size: 1, title: 'small' }, { label: 'M', size: 2, title: 'medium' }, { label: 'L', size: 3, title: 'large' }, { label: 'XL', size: 4, title: 'extraLarge' }]
-    : [{ label: 'XS', size: 1, title: 'small' }, { label: 'S', size: FARM_CARD_SIZE, title: 'small' }, { label: 'M', size: 2, title: 'medium' }, { label: 'L', size: 3, title: 'large' }, { label: 'XL', size: 4, title: 'extraLarge' }];
+    : [{ label: 'XS', size: 1, title: 'extraSmall' }, { label: 'S', size: FARM_CARD_SIZE, title: 'small' }, { label: 'M', size: 2, title: 'medium' }, { label: 'L', size: 3, title: 'large' }, { label: 'XL', size: 4, title: 'extraLarge' }];
 
   // Increment version counter whenever a printer status cache entry is updated so
   // filteredPrinters re-computes reactively on WebSocket-driven status changes.

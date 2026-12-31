@@ -5,7 +5,7 @@
  * and the request must name the card's own printer id. Without
  * `printers:control` the buttons are disabled and nothing can be sent.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
@@ -183,6 +183,49 @@ describe('PrintersPage print control wiring', () => {
     await user.click(pause);
     expect(screen.queryByRole('button', { name: 'Stop Print' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Pause Print' })).toBeNull();
+    expect(sent).toEqual([]);
+  });
+});
+
+describe('PrintersPage — new S plate confirmation', () => {
+  beforeEach(() => {
+    permissions.denied = new Set();
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : null);
+  });
+  afterEach(() => { vi.mocked(localStorage.getItem).mockReset(); });
+
+  function serveHeldPlate() {
+    const sent: string[] = [];
+    let held = true;
+    server.use(
+      http.get('/api/v1/printers/', () => HttpResponse.json([{ ...mockPrinter, require_plate_clear: true }])),
+      http.get('/api/v1/queue/', () => HttpResponse.json([])),
+      http.get('/api/v1/printers/:id/status', () => HttpResponse.json({ ...statusFor('IDLE'), connected: false, awaiting_plate_clear: held })),
+      http.post('/api/v1/printers/:id/clear-plate', ({ params }) => {
+        sent.push(String(params.id));
+        held = false;
+        return HttpResponse.json({ success: true });
+      }),
+    );
+    render(<PrintersPage />);
+    return sent;
+  }
+
+  it('releases the correct held plate while the printer is powered off', async () => {
+    const sent = serveHeldPlate();
+    const button = await screen.findByRole('button', { name: 'Mark plate as cleared' });
+    await userEvent.setup().click(button);
+    await waitFor(() => expect(sent).toEqual([String(PRINTER_ID)]));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark plate as cleared' })).not.toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'Back' })).not.toBeInTheDocument();
+  });
+
+  it('does not send a clear request without printers:clear_plate', async () => {
+    permissions.denied = new Set(['printers:clear_plate']);
+    const sent = serveHeldPlate();
+    const button = await screen.findByRole('button', { name: 'Mark plate as cleared' });
+    expect(button).toBeDisabled();
+    await userEvent.setup().click(button);
     expect(sent).toEqual([]);
   });
 });

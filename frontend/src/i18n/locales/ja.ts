@@ -387,6 +387,7 @@ export default {
     },
     // Card size
     cardSize: {
+      extraSmall: '特小',
       small: '小',
       medium: '中',
       large: '大',

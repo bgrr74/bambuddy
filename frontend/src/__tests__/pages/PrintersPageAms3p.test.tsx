@@ -5,8 +5,8 @@
  * five PrintTools (rack ids 16-20), slots 0-4 loaded.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { screen, waitFor, within } from '@testing-library/react';
 import { render } from '../utils';
 import { PrintersPage } from '../../pages/PrintersPage';
 import { http, HttpResponse } from 'msw';
@@ -100,6 +100,19 @@ describe('PrintersPage - P3C AMS 3P', () => {
       http.get('/api/v1/queue/', () => HttpResponse.json([])),
       http.get('/api/v1/printers/:id/status', () => HttpResponse.json(p3cStatus)),
     );
+  });
+
+  it('compact view displays seven rack slots and summarizes unused external inputs', async () => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : null);
+    try {
+      render(<PrintersPage />);
+      const card = await screen.findByTestId('farm-card');
+      await within(card).findByText('AMS 3P');
+      const slots = within(card).getAllByTestId('farm-slot');
+      expect(slots).toHaveLength(7);
+      expect(slots.map(slot => slot.style.gridRow)).toEqual(['2', '1', '2', '1', '2', '1', '2']);
+      expect(within(card).getByText('All 7 external inputs are empty')).toBeInTheDocument();
+    } finally { vi.mocked(localStorage.getItem).mockReset(); }
   });
 
   it('draws one AMS 3P card with its seven slots staggered, as wide as a four-slot AMS (#3899)', async () => {

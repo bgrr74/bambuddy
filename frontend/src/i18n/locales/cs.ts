@@ -390,6 +390,7 @@ export default {
     },
     // Card size
     cardSize: {
+      extraSmall: 'Velmi malé karty',
       small: 'Malé karty',
       medium: 'Střední karty',
       large: 'Velké karty',

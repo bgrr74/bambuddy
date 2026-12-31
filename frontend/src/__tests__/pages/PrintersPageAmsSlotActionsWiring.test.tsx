@@ -529,6 +529,28 @@ describe('A spool on a slot the printer reports loaded but blank (#3434)', () =>
   const withBlankSlots = (slot2: Record<string, unknown> = blank) =>
     statusWith([amsUnit({ tray: [{ id: 0, ...baseTray }, { id: 1, ...blank }, { id: 2, ...slot2 }, { id: 3, ...baseTray }] })]);
 
+  it.each([false, true])('compact view retains pending assigned material (Spoolman=%s)', async (spoolman) => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : null);
+    try {
+      setup({ status: withBlankSlots(), spoolman });
+      const card = await screen.findByTestId('farm-card');
+      await waitFor(() => expect(within(card).getAllByText('PLA')).toHaveLength(3));
+      const slot = within(card).getByRole('img', { name: /Slot 2.*Generic PLA Basic.*not configured on the printer yet/ });
+      expect(slot.querySelector('[data-pending-config="true"]')).not.toBeNull();
+      expect(slot).not.toHaveAccessibleName(/%/);
+    } finally { vi.mocked(localStorage.getItem).mockReset(); }
+  });
+
+  it.each([false, true])('compact view uses the assigned spool fill over AMS remain (Spoolman=%s)', async (spoolman) => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : null);
+    try {
+      setup({ status: statusWith([amsUnit({ tray: [0, 1, 2, 3].map(id => ({ ...baseTray, id, remain: 10 })) })]), spoolman });
+      const slot = await screen.findByRole('img', { name: /Slot 2 · PLA · 80%/ });
+      expect(slot).toBeInTheDocument();
+      expect(screen.getByRole('img', { name: /Slot 1 · PLA · 10%/ })).toBeInTheDocument();
+    } finally { vi.mocked(localStorage.getItem).mockReset(); }
+  });
+
   it('built-in: the card shows the assigned spool in its colour, and unassigns it', async () => {
     const user = userEvent.setup();
     const sent = setup({ status: withBlankSlots() });

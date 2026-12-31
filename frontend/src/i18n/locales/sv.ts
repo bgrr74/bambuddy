@@ -388,6 +388,7 @@ export default {
     },
     // Card size
     cardSize: {
+      extraSmall: 'Extra små kort',
       small: 'Små kort',
       medium: 'Mellanstora kort',
       large: 'Stora kort',
