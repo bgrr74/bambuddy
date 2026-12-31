@@ -5387,7 +5387,8 @@ function PrinterCard({
             const pending = empty ? pendingSlotSpool(emptyKind, spoolmanEnabled ? slotSpool : inventoryAssignment?.spool, undefined, inDryer) : null;
             const slotLive = live && (amsId === EXTERNAL_AMS_ID ? !!status?.vt_tray?.length : !!status?.ams?.length);
             const fill = !empty && slotLive && rawFill != null && Number.isFinite(rawFill) ? Math.min(100, Math.max(0, rawFill)) : null;
-            const material = tray?.tray_type || pending?.material || t(emptyKind === 'reset' ? 'ams.slotUnconfigured' : 'ams.slotEmpty');
+            // Match the expanded external tile's fallback; unknown AMS slots still use '?'.
+            const material = tray?.tray_type || pending?.material || t(emptyKind === 'reset' && amsId !== EXTERNAL_AMS_ID ? 'ams.slotUnconfigured' : 'ams.slotEmpty');
             const selected = slotLive && !empty && (amsId === EXTERNAL_AMS_ID ? isExternalActive(globalId, farmLayout.rack) : effectiveTrayNow === globalId);
             const mappingIndex = slotLive && active ? activeMapping.indexOf(globalId) : -1;
             const expected = slotLive && expectedTray === globalId;
@@ -5415,6 +5416,14 @@ function PrinterCard({
           };
           const shownExternals = visibleExternalTrays(farmExternalTrays, farmLayout.rack);
           const showExternals = !externalSpoolHidden || amsData.length === 0;
+          // Allocate space by physical slot count, including each group's padding
+          // and gaps. Wrap whole units when the card cannot fit them side by side.
+          const filamentGroupStyle = (columns: number): React.CSSProperties => {
+            const minimum = columns * 3 + Math.max(0, columns - 1) * 0.25 + 0.5;
+            const width = `min(100%, ${minimum}rem)`;
+            return { flexGrow: columns, flexBasis: width, minWidth: width };
+          };
+          const externalColumns = shownExternals.length === 0 ? 4 : Math.min(4, shownExternals.length);
           return (
             <div className="min-w-0" data-testid="farm-card">
               <div className="h-5 truncate text-xs font-medium text-white" title={name || undefined} data-testid="farm-print-name">{name}</div>
@@ -5441,15 +5450,16 @@ function PrinterCard({
                 )}
                 {preheat && soakSecondsLeft != null && <span className="truncate">{t('printers.queuePreheat.soakLeft', { time: formatCountdown(soakSecondsLeft) })}</span>}
               </div>
-              <div className="mt-2 border-t border-bambu-dark-tertiary pt-2 min-h-[76px] space-y-2" data-testid="farm-filaments">
+              <div className="mt-2 border-t border-bambu-dark-tertiary pt-2 min-h-[76px] flex flex-wrap items-start gap-2" data-testid="farm-filaments">
                 {amsData.map(ams => {
                   const label = amsLabels?.[ams.id] || getAmsLabel(ams.id, ams.ams_type);
                   const count = amsUnitSlotCount(ams);
                   const rack = isRackAms(layoutAmsType(farmLayout, ams.id));
+                  const columns = rack ? rackSlotGridColumns(count) : Math.min(4, count);
                   return (
-                    <div key={ams.id}>
+                    <div key={ams.id} style={filamentGroupStyle(rack ? columns / 2 : columns)}>
                       <div className="h-4 truncate text-[11px] font-medium text-white" title={label}>{label}</div>
-                      <div className="grid gap-1 rounded-lg bg-bambu-dark p-1" style={{ gridTemplateColumns: `repeat(${rack ? rackSlotGridColumns(count) : Math.min(4, count)}, minmax(0, 1fr))` }}>
+                      <div className="grid gap-1 rounded-lg bg-bambu-dark p-1" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
                         {Array.from({ length: count }, (_, slot) => {
                           const tray = isAmsHtUnit(ams.id) ? ams.tray[0] : trayForSlot(ams.tray, slot);
                           const slotId = isAmsHtUnit(ams.id) ? tray?.id ?? 0 : slot;
@@ -5471,14 +5481,14 @@ function PrinterCard({
                   );
                 })}
                 {showExternals && farmExternalTrays.length > 0 && (
-                  <div data-testid="farm-externals">
-                    <div className="h-4 truncate text-[11px] font-medium text-white">{t('printers.external')}</div>
+                  <div data-testid="farm-externals" style={filamentGroupStyle(externalColumns)}>
+                    <div className="h-4 truncate text-[11px] font-medium text-white" title={t('printers.external')}>{t('printers.external')}</div>
                     {shownExternals.length === 0 ? (
                       <div className="flex h-14 items-center rounded-lg bg-bambu-dark p-1 text-[10px] text-bambu-gray">
                         {t('printers.externalInputsEmpty', { count: farmExternalTrays.length })}
                       </div>
                     ) : (
-                      <div className="grid grid-cols-4 gap-1 rounded-lg bg-bambu-dark p-1">
+                      <div className="grid gap-1 rounded-lg bg-bambu-dark p-1" style={{ gridTemplateColumns: `repeat(${externalColumns}, minmax(0, 1fr))` }}>
                         {shownExternals.map(tray => {
                           const trayId = tray.id ?? 254;
                           return renderSlot({ tray, amsId: EXTERNAL_AMS_ID, slot: externalSlotIndex(trayId),

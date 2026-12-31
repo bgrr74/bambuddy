@@ -241,6 +241,34 @@ describe('PrintersPage — experimental farm card', () => {
     expect(slots[8]).toHaveTextContent('P1');
   });
 
+  it('lays out a regular AMS and an empty external spool as proportional, wrapping groups', async () => {
+    useStatus({ ...printingStatus, ams: [{ id: 0, tray: [{ id: 0, tray_type: 'PLA', remain: 20 }] }],
+      vt_tray: [{ id: 254, tray_type: '' }] });
+    render(<PrintersPage />);
+    const external = await screen.findByTestId('farm-externals');
+    const filaments = screen.getByTestId('farm-filaments');
+    // External inputs use the same material fallback as the expanded card;
+    // unreported AMS slots still remain unknown.
+    expect(within(external).getByTestId('farm-slot')).toHaveAccessibleName(/Empty/);
+    expect(within(filaments).getAllByText('?')).toHaveLength(3);
+    expect(filaments).toHaveClass('flex', 'flex-wrap');
+    const ams = filaments.firstElementChild as HTMLElement;
+    expect(external.parentElement).toBe(filaments);
+    expect(ams.style.flexGrow).toBe('4');
+    expect(external.style.flexGrow).toBe('1');
+    expect((external.lastElementChild as HTMLElement).style.gridTemplateColumns).toBe('repeat(1, minmax(0, 1fr))');
+  });
+
+  it('keeps the compact AMS visible when its external spool is hidden', async () => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : key === 'printerHiddenExternalSpools' ? '{"1":true}' : null);
+    useStatus({ ...printingStatus, ams: [{ id: 0, tray: [{ id: 0, tray_type: 'PLA', remain: 20 }] }],
+      vt_tray: [{ id: 254, tray_type: 'PETG', remain: 60 }] });
+    render(<PrintersPage />);
+    const card = await screen.findByTestId('farm-card');
+    await waitFor(() => expect(within(card).getAllByTestId('farm-slot')).toHaveLength(4));
+    expect(within(card).queryByTestId('farm-externals')).not.toBeInTheDocument();
+  });
+
   it('shows an external-only printer even with a stored hide-external preference', async () => {
     vi.mocked(localStorage.getItem).mockImplementation(key => key === 'printerCardSize' ? '1.5' : key === 'printerHiddenExternalSpools' ? '{"1":true}' : null);
     useStatus({ ...printingStatus, ams: [], tray_now: 254, vt_tray: [{ id: 254, tray_type: 'PETG', tray_color: '00FF00FF', remain: 60 }] });
@@ -256,6 +284,7 @@ describe('PrintersPage — experimental farm card', () => {
       vt_tray: [{ id: 255, tray_type: 'PLA', remain: 30 }, { id: 254, tray_type: 'PETG', remain: 50 }] });
     render(<PrintersPage />);
     const external = await screen.findByTestId('farm-externals');
+    expect((external.lastElementChild as HTMLElement).style.gridTemplateColumns).toBe('repeat(2, minmax(0, 1fr))');
     const [left, right] = within(external).getAllByTestId('farm-slot');
     expect(left).toHaveAccessibleName(/PETG · 50%/);
     expect(left).not.toHaveAttribute('data-active');
